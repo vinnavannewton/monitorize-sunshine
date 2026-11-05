@@ -1028,6 +1028,7 @@ namespace pipewire {
       int desktop_height = 0;
       int desktop_logical_width = 0;
       int desktop_logical_height = 0;
+      int min_x = 0, min_y = 0;
       std::string target_output = config::video.output_name;
       bool matched = false;
 
@@ -1045,6 +1046,8 @@ namespace pipewire {
           matched = true;
           BOOST_LOG(info) << "[pipewire] Matched output '"sv << monitor->name << "' offset: "sv << offset_x << 'x' << offset_y << " logical: "sv << logical_width << 'x' << logical_height;
         }
+        min_x = std::min(min_x, monitor->viewport.offset_x);
+        min_y = std::min(min_y, monitor->viewport.offset_y);
         // Update desktop dimensions to setup maximum environment size over all screens
         desktop_width = std::max(desktop_width, monitor->viewport.offset_x + monitor->viewport.width);
         desktop_height = std::max(desktop_height, monitor->viewport.offset_y + monitor->viewport.height);
@@ -1052,6 +1055,10 @@ namespace pipewire {
         desktop_logical_width = std::max(desktop_logical_width, monitor->viewport.offset_x + monitor->viewport.logical_width);
         desktop_logical_height = std::max(desktop_logical_height, monitor->viewport.offset_y + monitor->viewport.logical_height);
       }
+      this->env_offset_x = min_x;
+      this->env_offset_y = min_y;
+      desktop_logical_width -= min_x;
+      desktop_logical_height -= min_y;
       if (env_height <= 0 || env_width <= 0) {
         this->env_width = desktop_width;
         this->env_height = desktop_height;

@@ -395,6 +395,8 @@ namespace platf {
     int logical_height;  ///< Logical height after display scaling.
     int env_offset_x {};  ///< Horizontal origin of the full input environment in native desktop coordinates.
     int env_offset_y {};  ///< Vertical origin of the full input environment in native desktop coordinates.
+    int desktop_width {};  ///< Full logical desktop width for native-input mouse fallback.
+    int desktop_height {};  ///< Full logical desktop height for native-input mouse fallback.
   };
 
   // These values must match Limelight-internal.h's SS_FF_* constants!

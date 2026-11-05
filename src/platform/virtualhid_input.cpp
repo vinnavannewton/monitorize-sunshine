@@ -23,6 +23,10 @@
 #include "src/logging.h"
 #include "virtualhid_input.h"
 
+#ifdef __linux__
+  #include "src/platform/linux/monitorize_input_mapping.h"
+#endif
+
 using namespace std::literals;
 
 namespace platf::virtualhid {
@@ -581,14 +585,29 @@ namespace platf::virtualhid {
       return;
     }
 
+#ifdef __linux__
+    if (std::getenv("MONITORIZE_INPUT_INSTANCE")) {
+      native_touch = native_pen = false;
+    }
+#endif
     const auto &capabilities = global->runtime->capabilities();
     if (capabilities.supports_touchscreen) {
       lvh::CreateTouchscreenOptions options;
       options.profile = lvh::profiles::touchscreen();
       options.stable_id = "sunshine-touchscreen";
+#ifdef __linux__
+      if (const char *slot = std::getenv("MONITORIZE_INPUT_INSTANCE")) {
+        options.profile.vendor_id = 0x4d5a;
+        options.profile.product_id = std::string_view(slot) == "2" ? 0x1003 : 0x1001;
+        options.profile.name = std::string("Monitorize Touch ") + slot;
+      }
+#endif
       auto created = global->runtime->create_touchscreen(options);
       if (created) {
         touch = std::move(created.touchscreen);
+#ifdef __linux__
+        native_touch = bind_monitorize_input(options.profile, "touch");
+#endif
       } else {
         log_failure("create libvirtualhid touchscreen"sv, created.status);
       }
@@ -597,12 +616,28 @@ namespace platf::virtualhid {
       lvh::CreatePenTabletOptions options;
       options.profile = lvh::profiles::pen_tablet();
       options.stable_id = "sunshine-pen-tablet";
+#ifdef __linux__
+      if (const char *slot = std::getenv("MONITORIZE_INPUT_INSTANCE")) {
+        options.profile.vendor_id = 0x4d5a;
+        options.profile.product_id = std::string_view(slot) == "2" ? 0x1004 : 0x1002;
+        options.profile.name = std::string("Monitorize Pen ") + slot;
+      }
+#endif
       auto created = global->runtime->create_pen_tablet(options);
       if (created) {
         pen = std::move(created.pen_tablet);
+#ifdef __linux__
+        native_pen = bind_monitorize_input(options.profile, "pen");
+#endif
       } else {
         log_failure("create libvirtualhid pen tablet"sv, created.status);
       }
+    }
+  }
+
+  client_context_t::~client_context_t() {
+    if (global && (emulated_touch || emulated_pen)) {
+      button_mouse(*global, 1, true);
     }
   }
 
@@ -950,7 +985,34 @@ namespace platf::virtualhid {
     }
   }
 
+  /** @brief Move the emulated pointer using normalized output coordinates. @param context Client state. @param port Output and desktop geometry. @param x Normalized X. @param y Normalized Y. */
+  void emulated_pointer(client_context_t &context, const touch_port_t &port, float x, float y) {
+    auto desktop = port;
+    desktop.width = port.desktop_width;
+    desktop.height = port.desktop_height;
+    abs_mouse(*context.global, desktop, port.offset_x + std::clamp(x, 0.0F, 1.0F) * port.logical_width, port.offset_y + std::clamp(y, 0.0F, 1.0F) * port.logical_height);
+  }
+
   void touch_update(client_context_t &context, const touch_port_t &touch_port, const touch_input_t &touch) {
+    if (!context.native_touch) {
+      if (touch.eventType == LI_TOUCH_EVENT_DOWN && !context.emulated_touch) {
+        context.emulated_touch = touch.pointerId;
+        emulated_pointer(context, touch_port, touch.x, touch.y);
+        if (!context.emulated_pen) {
+          button_mouse(*context.global, 1, false);
+        }
+      } else if (context.emulated_touch && (touch.pointerId == *context.emulated_touch || touch.eventType == LI_TOUCH_EVENT_CANCEL_ALL)) {
+        if (touch.eventType == LI_TOUCH_EVENT_MOVE) {
+          emulated_pointer(context, touch_port, touch.x, touch.y);
+        } else if (touch.eventType == LI_TOUCH_EVENT_UP || touch.eventType == LI_TOUCH_EVENT_CANCEL || touch.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
+          if (!context.emulated_pen) {
+            button_mouse(*context.global, 1, true);
+          }
+          context.emulated_touch.reset();
+        }
+      }
+      return;
+    }
     if (!context.touch) {
       return;
     }
@@ -995,6 +1057,17 @@ namespace platf::virtualhid {
   }
 
   void pen_update(client_context_t &context, const touch_port_t &touch_port, const pen_input_t &pen) {
+    if (!context.native_pen) {
+      const bool pressed = pen.eventType == LI_TOUCH_EVENT_DOWN || pen.eventType == LI_TOUCH_EVENT_MOVE;
+      if (pressed || pen.eventType == LI_TOUCH_EVENT_HOVER) {
+        emulated_pointer(context, touch_port, pen.x, pen.y);
+      }
+      if (pressed != context.emulated_pen && !context.emulated_touch) {
+        button_mouse(*context.global, 1, !pressed);
+      }
+      context.emulated_pen = pressed;
+      return;
+    }
     if (!context.pen) {
       return;
     }

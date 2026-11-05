@@ -4,9 +4,9 @@
  */
 // standard includes
 #include <array>
+#include <cstring>
 #include <errno.h>
 #include <fcntl.h>
-#include <cstring>
 #include <filesystem>
 #include <future>
 #include <ranges>
@@ -26,8 +26,8 @@
 // local includes
 #include "cuda.h"
 #include "graphics.h"
-#include "kmsgrab.h"
 #include "kms_plane.h"
+#include "kmsgrab.h"
 #include "src/config.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
@@ -345,6 +345,8 @@ namespace platf {
      */
     using conn_type_count_t = std::map<std::uint32_t, std::uint32_t>;
 
+    static int env_offset_x;  ///< Logical desktop left edge.
+    static int env_offset_y;  ///< Logical desktop top edge.
     static int env_width;
     static int env_height;
 
@@ -1315,6 +1317,8 @@ namespace platf {
             img_offset_x = crtc->x;
             img_offset_y = crtc->y;
 
+            this->env_offset_x = kms::env_offset_x;
+            this->env_offset_y = kms::env_offset_y;
             this->env_width = ::platf::kms::env_width;
             this->env_height = ::platf::kms::env_height;
 
@@ -2003,11 +2007,7 @@ namespace platf {
         }
 
         if (cpu_map_vkms) {
-          if ((sd.fourcc != DRM_FORMAT_XRGB8888 && sd.fourcc != DRM_FORMAT_ARGB8888) ||
-              (sd.modifier != DRM_FORMAT_MOD_LINEAR && sd.modifier != DRM_FORMAT_MOD_INVALID) ||
-              sd.fds[0] < 0 || img_offset_x < 0 || img_offset_y < 0 ||
-              img_offset_x + width > sd.width || img_offset_y + height > sd.height ||
-              sd.pitches[0] < static_cast<std::uint32_t>(sd.width) * 4) {
+          if ((sd.fourcc != DRM_FORMAT_XRGB8888 && sd.fourcc != DRM_FORMAT_ARGB8888) || (sd.modifier != DRM_FORMAT_MOD_LINEAR && sd.modifier != DRM_FORMAT_MOD_INVALID) || sd.fds[0] < 0 || img_offset_x < 0 || img_offset_y < 0 || img_offset_x + width > sd.width || img_offset_y + height > sd.height || sd.pitches[0] < static_cast<std::uint32_t>(sd.width) * 4) {
             BOOST_LOG(error) << "Unsupported VKMS framebuffer layout for CPU capture"sv;
             return capture_e::capture_error;
           }
@@ -2029,9 +2029,7 @@ namespace platf {
                          static_cast<std::size_t>(img_offset_x) * 4;
           auto *target = static_cast<std::uint8_t *>(img_out->data);
           for (int y = 0; y < height; ++y) {
-            std::memcpy(target + static_cast<std::size_t>(y) * img_out->row_pitch,
-                        source + static_cast<std::size_t>(y) * sd.pitches[0],
-                        static_cast<std::size_t>(width) * 4);
+            std::memcpy(target + static_cast<std::size_t>(y) * img_out->row_pitch, source + static_cast<std::size_t>(y) * sd.pitches[0], static_cast<std::size_t>(width) * 4);
           }
           sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
           ioctl(fb_fd[0].el, DMA_BUF_IOCTL_SYNC, &sync);
@@ -2290,9 +2288,7 @@ namespace platf {
         // Virtual KMS scanout buffers cannot reliably be imported as textures
         // on the encoding GPU. Copy through RAM while retaining the encoder.
         version_t driver {drmGetVersion(card.fd.el)};
-        if (driver && driver->name &&
-            (std::string_view(driver->name) == "vkms" ||
-             std::string_view(driver->name) == "monitorize_vkms")) {
+        if (driver && driver->name && (std::string_view(driver->name) == "vkms" || std::string_view(driver->name) == "monitorize_vkms")) {
           BOOST_LOG(info) << "Using RAM transfer for VKMS KMS capture"sv;
           return -1;
         }
@@ -2547,6 +2543,8 @@ namespace platf {
       correlate_to_wayland(cds);
     }
 
+    kms::env_offset_x = 0;
+    kms::env_offset_y = 0;
     // Deduce the full virtual desktop size
     kms::env_width = 0;
     kms::env_height = 0;
@@ -2560,6 +2558,8 @@ namespace platf {
         BOOST_LOG(debug) << "Resolution: "sv << monitor_descriptor.viewport.width << 'x' << monitor_descriptor.viewport.height;
         BOOST_LOG(debug) << "Offset: "sv << monitor_descriptor.viewport.offset_x << 'x' << monitor_descriptor.viewport.offset_y;
 
+        kms::env_offset_x = std::min(kms::env_offset_x, monitor_descriptor.viewport.offset_x);
+        kms::env_offset_y = std::min(kms::env_offset_y, monitor_descriptor.viewport.offset_y);
         kms::env_width = std::max(kms::env_width, monitor_descriptor.viewport.offset_x + monitor_descriptor.viewport.width);
         kms::env_height = std::max(kms::env_height, monitor_descriptor.viewport.offset_y + monitor_descriptor.viewport.height);
 
@@ -2568,6 +2568,8 @@ namespace platf {
       }
     }
 
+    kms::env_logical_width -= kms::env_offset_x;
+    kms::env_logical_height -= kms::env_offset_y;
     BOOST_LOG(debug) << "Desktop resolution: "sv << kms::env_width << 'x' << kms::env_height;
 
     kms::card_descriptors = std::move(cds);

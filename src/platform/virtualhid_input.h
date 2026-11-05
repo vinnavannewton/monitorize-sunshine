@@ -80,6 +80,12 @@ namespace platf::virtualhid {
      */
     explicit client_context_t(input_context_t &input);
 
+    bool native_touch = true;  ///< Whether the touchscreen has an isolated native output binding.
+    bool native_pen = true;  ///< Whether the pen has an isolated native output binding.
+    std::optional<std::uint32_t> emulated_touch;  ///< Contact owning the emulated mouse button.
+    bool emulated_pen = false;  ///< Emulated pen tip button state.
+    /** @brief Release emulated pointer buttons when the client disconnects. */
+    ~client_context_t();
     input_context_t *global = nullptr;  ///< Shared global input context.
     std::unique_ptr<lvh::Touchscreen> touch;  ///< Per-client touchscreen.
     std::unique_ptr<lvh::PenTablet> pen;  ///< Per-client pen tablet.

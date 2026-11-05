@@ -3,6 +3,8 @@
  * @brief Definitions for wlgrab capture.
  */
 // standard includes
+#include "src/monitorize_control.h"
+
 #include <charconv>
 #include <cstdint>
 #include <filesystem>
@@ -12,7 +14,6 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
-#include "src/monitorize_control.h"
 
 // platform includes
 #include <fcntl.h>
@@ -20,7 +21,6 @@
 #include <xf86drm.h>
 
 // local includes
-#include <gbm.h>
 #include "cuda.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
@@ -28,6 +28,8 @@
 #include "vaapi.h"
 #include "vulkan_encode.h"
 #include "wayland.h"
+
+#include <gbm.h>
 
 using namespace std::literals;
 
@@ -363,12 +365,19 @@ namespace wl {
 
       int desktop_logical_width = 0;
       int desktop_logical_height = 0;
+      int min_x = 0, min_y = 0;
       for (auto &monitor_entry : interface.monitors) {
         auto output_monitor = monitor_entry.get();
+        min_x = std::min(min_x, output_monitor->viewport.offset_x);
+        min_y = std::min(min_y, output_monitor->viewport.offset_y);
         desktop_logical_width = std::max(desktop_logical_width, output_monitor->viewport.offset_x + output_monitor->viewport.logical_width);
         desktop_logical_height = std::max(desktop_logical_height, output_monitor->viewport.offset_y + output_monitor->viewport.logical_height);
       }
 
+      this->env_offset_x = min_x;
+      this->env_offset_y = min_y;
+      desktop_logical_width -= min_x;
+      desktop_logical_height -= min_y;
       this->env_logical_width = desktop_logical_width;
       this->env_logical_height = desktop_logical_height;
 

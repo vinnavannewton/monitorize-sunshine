@@ -1401,6 +1401,10 @@ namespace input {
       static_cast<int>(monitor_logical_h),
       static_cast<int>(monitor_logical_w),
       static_cast<int>(monitor_logical_h),
+      touch_port.env_offset_x,
+      touch_port.env_offset_y,
+      touch_port.env_logical_width ? touch_port.env_logical_width : touch_port.env_width,
+      touch_port.env_logical_height ? touch_port.env_logical_height : touch_port.env_height,
     };
   }
 
