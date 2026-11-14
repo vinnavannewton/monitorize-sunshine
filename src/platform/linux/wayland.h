@@ -667,7 +667,7 @@ namespace wl {
     wl_output *output;  ///< Wayland output associated with this monitor.
     std::string name;  ///< xdg-output name used for display selection.
     std::string description;  ///< xdg-output description used for logs and UI.
-    platf::touch_port_t viewport;  ///< Logical monitor bounds used to scale absolute input.
+    platf::touch_port_t viewport {};  ///< Logical monitor bounds used to scale absolute input.
     std::int32_t refresh_mhz {0};  ///< Refresh rate of the current mode in mHz, 0 when the compositor did not say.
     wl_output_listener wl_listener;  ///< Callback table for wl-output events.
     zxdg_output_v1_listener xdg_listener;  ///< Callback table for xdg-output events.
@@ -808,12 +808,6 @@ namespace wl {
    * @return Monitors reported by the Wayland compositor, optionally filtered by name.
    */
   std::vector<std::unique_ptr<monitor_t>> monitors(const char *display_name = nullptr);
-  /**
-   * @brief Initialize Wayland registry interfaces required for capture.
-   *
-   * @return 0 on success; nonzero or negative platform status on failure.
-   */
-  int init();
 }  // namespace wl
 #else
 
@@ -835,15 +829,12 @@ namespace wl {
     wl_output *output;
     std::string name;
     std::string description;
-    platf::touch_port_t viewport;
+    platf::touch_port_t viewport {};
   };
 
   inline std::vector<std::unique_ptr<monitor_t>> monitors(const char *display_name = nullptr) {
     return {};
   }
 
-  inline int init() {
-    return -1;
-  }
 }  // namespace wl
 #endif

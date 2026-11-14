@@ -4,6 +4,7 @@
  */
 // standard includes
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <errno.h>
 #include <fcntl.h>
@@ -350,8 +351,6 @@ namespace platf {
     static int env_width;
     static int env_height;
 
-    static int env_logical_width;
-    static int env_logical_height;
 
     /**
      * @brief Convert a DRM plane type value to a diagnostic string.
@@ -466,66 +465,6 @@ namespace platf {
         return card_filter_e::non_nvidia_only;
       }
       return card_filter_e::any;
-    }
-
-    static std::uint32_t from_view(const std::string_view &string) {
-#ifndef DOXYGEN
-  #define _CONVERT(x, y) \
-    if (string == x) \
-    return DRM_MODE_CONNECTOR_##y
-#endif
-
-      // This list was created from the following sources:
-      // https://gitlab.freedesktop.org/mesa/drm/-/blob/main/xf86drmMode.c (drmModeGetConnectorTypeName)
-      // https://gitlab.freedesktop.org/wayland/weston/-/blob/e74f2897b9408b6356a555a0ce59146836307ff5/libweston/backend-drm/drm.c#L1458-1477
-      // https://github.com/GNOME/mutter/blob/65d481594227ea7188c0416e8e00b57caeea214f/src/backends/meta-monitor-manager.c#L1618-L1639
-      _CONVERT("VGA"sv, VGA);
-      _CONVERT("DVII"sv, DVII);
-      _CONVERT("DVI-I"sv, DVII);
-      _CONVERT("DVID"sv, DVID);
-      _CONVERT("DVI-D"sv, DVID);
-      _CONVERT("DVIA"sv, DVIA);
-      _CONVERT("DVI-A"sv, DVIA);
-      _CONVERT("Composite"sv, Composite);
-      _CONVERT("SVIDEO"sv, SVIDEO);
-      _CONVERT("S-Video"sv, SVIDEO);
-      _CONVERT("LVDS"sv, LVDS);
-      _CONVERT("Component"sv, Component);
-      _CONVERT("9PinDIN"sv, 9PinDIN);
-      _CONVERT("DIN"sv, 9PinDIN);
-      _CONVERT("DisplayPort"sv, DisplayPort);
-      _CONVERT("DP"sv, DisplayPort);
-      _CONVERT("HDMIA"sv, HDMIA);
-      _CONVERT("HDMI-A"sv, HDMIA);
-      _CONVERT("HDMI"sv, HDMIA);
-      _CONVERT("HDMIB"sv, HDMIB);
-      _CONVERT("HDMI-B"sv, HDMIB);
-      _CONVERT("TV"sv, TV);
-      _CONVERT("eDP"sv, eDP);
-      _CONVERT("Meta"sv, VIRTUAL);  ///<  GNOME Shell (Mutter) virtual monitor
-      _CONVERT("VIRTUAL"sv, VIRTUAL);
-      _CONVERT("Virtual"sv, VIRTUAL);
-      _CONVERT("DSI"sv, DSI);
-      _CONVERT("DPI"sv, DPI);
-      _CONVERT("WRITEBACK"sv, WRITEBACK);
-      _CONVERT("Writeback"sv, WRITEBACK);
-      _CONVERT("SPI"sv, SPI);
-#ifdef DRM_MODE_CONNECTOR_USB
-      _CONVERT("USB"sv, USB);
-#endif
-
-      // If the string starts with "Unknown", it may have the raw type
-      // value appended to the string. Let's try to read it.
-      if (string.find("Unknown"sv) == 0) {
-        std::uint32_t type;
-        std::string null_terminated_string {string};
-        if (std::sscanf(null_terminated_string.c_str(), "Unknown%u", &type) == 1) {
-          return type;
-        }
-      }
-
-      BOOST_LOG(error) << "Unknown Monitor connector type ["sv << string << "]: Please report this to the GitHub issue tracker"sv;
-      return DRM_MODE_CONNECTOR_Unknown;
     }
 
     /**
@@ -1322,18 +1261,12 @@ namespace platf {
             this->env_width = ::platf::kms::env_width;
             this->env_height = ::platf::kms::env_height;
 
-            this->env_logical_width = ::platf::kms::env_logical_width;
-            this->env_logical_height = ::platf::kms::env_logical_height;
-
             auto monitor_pos = pos->crtc_to_monitor.find(plane->crtc_id);
             if (monitor_pos != std::end(pos->crtc_to_monitor)) {
               auto &viewport = monitor_pos->second.viewport;
 
               width = viewport.width;
               height = viewport.height;
-
-              logical_width = viewport.logical_width;
-              logical_height = viewport.logical_height;
 
               switch (card.get_panel_orientation(plane->plane_id)) {
                 case DRM_MODE_ROTATE_270:
@@ -1372,6 +1305,7 @@ namespace platf {
                 BOOST_LOG(info) << "Found connector ID ["sv << connector.connector_id << ']';
 
                 connector_id = connector.connector_id;
+                input_connector = std::format("{}-{}", drmModeGetConnectorTypeName(connector.type), connector.index);
 
                 auto connector_props = card.connector_props(*connector_id);
                 hdr_metadata_blob_id = card.prop_value_by_name(connector_props, "HDR_OUTPUT_METADATA"sv);
@@ -1388,6 +1322,28 @@ namespace platf {
 
       // Neatly break from nested for loop
       break_loop:
+
+        const char *session_type = std::getenv("XDG_SESSION_TYPE");
+        const std::string_view type = session_type ? session_type : "";
+        wayland_input = type == "wayland" || (type != "x11" && std::getenv("WAYLAND_DISPLAY"));
+        if (wayland_input) {
+          input_bounds = kms::input_geometry(wl::monitors(), input_connector);
+          offset_x = input_bounds.x;
+          offset_y = input_bounds.y;
+          logical_width = input_bounds.width;
+          logical_height = input_bounds.height;
+          env_offset_x = input_bounds.desktop_x;
+          env_offset_y = input_bounds.desktop_y;
+          env_logical_width = input_bounds.desktop_width;
+          env_logical_height = input_bounds.desktop_height;
+
+          // make_port requires a valid input environment before accepting absolute motion.
+          env_width = env_logical_width;
+          env_height = env_logical_height;
+          if (!logical_width) {
+            BOOST_LOG(warning) << "KMS absolute input has no Wayland geometry for "sv << input_connector;
+          }
+        }
 
         // Look for the cursor plane for this CRTC
         cursor_plane_id = -1;
@@ -1709,6 +1665,14 @@ namespace platf {
        * @return Capture status after refreshing framebuffer and cursor state.
        */
       inline capture_e refresh(file_t *file, egl::surface_descriptor_t *sd, std::optional<std::chrono::steady_clock::time_point> &frame_timestamp) {
+        // Isolation and scaling changes can leave the DRM framebuffer unchanged.
+        if (wayland_input && std::chrono::steady_clock::now() >= next_input_geometry_check) {
+          next_input_geometry_check = std::chrono::steady_clock::now() + 1s;
+          if (kms::input_geometry(wl::monitors(), input_connector) != input_bounds) {
+            return capture_e::reinit;
+          }
+        }
+
         // Check for a change in HDR metadata
         if (connector_id.has_value()) {
           auto connector_props = card.connector_props(*connector_id);
@@ -1790,6 +1754,11 @@ namespace platf {
       int img_offset_y;  ///< Img offset y.
 
       kms::empty_plane_timer_t empty_plane_timer {250ms};  ///< Reinitializes capture once the captured plane stays empty.
+
+      bool wayland_input {};  ///< Whether input geometry must come from Wayland.
+      std::string input_connector;  ///< Connector name advertised by the compositor.
+      kms::input_geometry_t input_bounds;  ///< Logical geometry published for this capture.
+      std::chrono::steady_clock::time_point next_input_geometry_check {std::chrono::steady_clock::now() + 1s};  ///< Next topology check.
 
       int plane_id;  ///< Plane ID.
       int crtc_id;  ///< Crtc ID.
@@ -2355,73 +2324,6 @@ namespace platf {
   }
 
   /**
-   * On Wayland, it's not possible to determine the position of the monitor on the desktop with KMS.
-   * Wayland does allow applications to query attached monitors on the desktop,
-   * however, the naming scheme is not standardized across implementations.
-   *
-   * As a result, correlating the KMS output to the wayland outputs is guess work at best.
-   * But, it's necessary for absolute mouse coordinates to work.
-   *
-   * This is an ugly hack :(
-   * @param cds Capture display state used by the KMS backend.
-   */
-  void correlate_to_wayland(std::vector<kms::card_descriptor_t> &cds) {
-    auto monitors = wl::monitors();
-
-    BOOST_LOG(info) << "-------- Start of KMS monitor list --------"sv;
-
-    for (auto &monitor : monitors) {
-      std::string_view name = monitor->name;
-
-      // Try to convert names in the format:
-      // {type}-{index}
-      // {index} is n'th occurrence of {type}
-      auto index_begin = name.find_last_of('-');
-
-      std::uint32_t index;
-      if (index_begin == std::string_view::npos) {
-        index = 1;
-      } else {
-        index = std::max<int64_t>(1, util::from_view(name.substr(index_begin + 1)));
-      }
-
-      auto type = kms::from_view(name.substr(0, index_begin));
-
-      for (auto &card_descriptor : cds) {
-        for (auto &[_, monitor_descriptor] : card_descriptor.crtc_to_monitor) {
-          if (monitor_descriptor.index == index && monitor_descriptor.type == type) {
-            monitor_descriptor.viewport.offset_x = monitor->viewport.offset_x;
-            monitor_descriptor.viewport.offset_y = monitor->viewport.offset_y;
-            monitor_descriptor.viewport.logical_width = monitor->viewport.logical_width;
-            monitor_descriptor.viewport.logical_height = monitor->viewport.logical_height;
-
-            // A sanity check, it's guesswork after all.
-            if (
-              monitor_descriptor.viewport.width != monitor->viewport.width ||
-              monitor_descriptor.viewport.height != monitor->viewport.height
-            ) {
-              BOOST_LOG(warning)
-                << "Mismatch on expected Resolution compared to actual resolution: "sv
-                << monitor_descriptor.viewport.width << 'x' << monitor_descriptor.viewport.height
-                << " vs "sv
-                << monitor->viewport.width << 'x' << monitor->viewport.height;
-            }
-
-            BOOST_LOG(info) << "Monitor " << monitor_descriptor.monitor_index << " is "sv << name << ": "sv << monitor->description;
-            goto break_for_loop;
-          }
-        }
-      }
-    break_for_loop:
-
-      BOOST_LOG(verbose) << "Reduced to name: "sv << name << ": "sv << index;
-    }
-
-    BOOST_LOG(info) << "--------- End of KMS monitor list ---------"sv;
-  }
-
-  // A list of names of displays accepted as display_name
-  /**
    * @brief Enumerate display names accepted by the KMS backend.
    *
    * @param hwdevice_type Hardware device type requested for capture or encode.
@@ -2525,9 +2427,6 @@ namespace platf {
           it->second.monitor_index = count;
         }
 
-        kms::env_width = std::max(kms::env_width, (int) (crtc->x + crtc->width));
-        kms::env_height = std::max(kms::env_height, (int) (crtc->y + crtc->height));
-
         kms::print(plane.get(), fb.get(), crtc.get());
         display_names.emplace_back(std::format("{}-{}", drmModeGetConnectorTypeName(it->second.type), it->second.index));
         count++;
@@ -2539,18 +2438,11 @@ namespace platf {
       });
     }
 
-    if (!wl::init()) {
-      correlate_to_wayland(cds);
-    }
-
     kms::env_offset_x = 0;
     kms::env_offset_y = 0;
     // Deduce the full virtual desktop size
     kms::env_width = 0;
     kms::env_height = 0;
-
-    kms::env_logical_width = 0;
-    kms::env_logical_height = 0;
 
     for (auto &card_descriptor : cds) {
       for (auto &[_, monitor_descriptor] : card_descriptor.crtc_to_monitor) {
@@ -2562,14 +2454,9 @@ namespace platf {
         kms::env_offset_y = std::min(kms::env_offset_y, monitor_descriptor.viewport.offset_y);
         kms::env_width = std::max(kms::env_width, monitor_descriptor.viewport.offset_x + monitor_descriptor.viewport.width);
         kms::env_height = std::max(kms::env_height, monitor_descriptor.viewport.offset_y + monitor_descriptor.viewport.height);
-
-        kms::env_logical_height = std::max(kms::env_logical_height, monitor_descriptor.viewport.offset_y + monitor_descriptor.viewport.logical_height);
-        kms::env_logical_width = std::max(kms::env_logical_width, monitor_descriptor.viewport.offset_x + monitor_descriptor.viewport.logical_width);
       }
     }
 
-    kms::env_logical_width -= kms::env_offset_x;
-    kms::env_logical_height -= kms::env_offset_y;
     BOOST_LOG(debug) << "Desktop resolution: "sv << kms::env_width << 'x' << kms::env_height;
 
     kms::card_descriptors = std::move(cds);

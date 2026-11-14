@@ -4,7 +4,58 @@
  */
 #pragma once
 
+#include <algorithm>
+#include <string_view>
+
 namespace platf::kms {
+
+  /**
+   * @brief Logical placement of the captured output within the Wayland desktop.
+   */
+  struct input_geometry_t {
+    int x {}, y {}, width {}, height {};
+    int desktop_x {}, desktop_y {}, desktop_width {}, desktop_height {};
+
+    bool operator==(const input_geometry_t &) const = default;
+  };
+
+  /**
+   * @brief Match an active Wayland output and calculate the logical desktop bounds.
+   * @param outputs Monitors reported by the compositor.
+   * @param connector Exact name of the DRM capture connector.
+   * @return Input geometry, or empty geometry if the target cannot be matched.
+   */
+  template<class Outputs>
+  input_geometry_t input_geometry(const Outputs &outputs, std::string_view connector) {
+    input_geometry_t geometry;
+    bool first = true;
+    int right = 0, bottom = 0;
+    for (const auto &output : outputs) {
+      const auto &port = output->viewport;
+      if (port.logical_width <= 0 || port.logical_height <= 0) {
+        continue;
+      }
+      if (output->name == connector) {
+        geometry.x = port.offset_x;
+        geometry.y = port.offset_y;
+        geometry.width = port.logical_width;
+        geometry.height = port.logical_height;
+      }
+      geometry.desktop_x = first ? port.offset_x : std::min(geometry.desktop_x, port.offset_x);
+      geometry.desktop_y = first ? port.offset_y : std::min(geometry.desktop_y, port.offset_y);
+      const int output_right = port.offset_x + port.logical_width;
+      const int output_bottom = port.offset_y + port.logical_height;
+      right = first ? output_right : std::max(right, output_right);
+      bottom = first ? output_bottom : std::max(bottom, output_bottom);
+      first = false;
+    }
+    if (!geometry.width) {
+      return {};
+    }
+    geometry.desktop_width = right - geometry.desktop_x;
+    geometry.desktop_height = bottom - geometry.desktop_y;
+    return geometry;
+  }
 
   /**
    * @brief Encoder-driven DRM card filter applied during KMS enumeration.

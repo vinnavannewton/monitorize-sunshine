@@ -128,7 +128,7 @@ namespace wl {
       return -1;
     }
 
-    BOOST_LOG(info) << "[wayland] Found display ["sv << display_name << ']';
+    BOOST_LOG(debug) << "[wayland] Found display ["sv << display_name << ']';
 
     return 0;
   }
@@ -191,26 +191,26 @@ namespace wl {
   inline void monitor_t::xdg_name(zxdg_output_v1 *, const char *name) {
     this->name = name;
 
-    BOOST_LOG(info) << "[wayland] Name: "sv << this->name;
+    BOOST_LOG(debug) << "[wayland] Name: "sv << this->name;
   }
 
   void monitor_t::xdg_description(zxdg_output_v1 *, const char *description) {
     this->description = description;
 
-    BOOST_LOG(info) << "[wayland] Found monitor: "sv << this->description;
+    BOOST_LOG(debug) << "[wayland] Found monitor: "sv << this->description;
   }
 
   void monitor_t::xdg_position(zxdg_output_v1 *, std::int32_t x, std::int32_t y) {
     viewport.offset_x = x;
     viewport.offset_y = y;
 
-    BOOST_LOG(info) << "[wayland] Offset: "sv << x << 'x' << y;
+    BOOST_LOG(debug) << "[wayland] Offset: "sv << x << 'x' << y;
   }
 
   void monitor_t::xdg_size(zxdg_output_v1 *, std::int32_t width, std::int32_t height) {
     viewport.logical_width = width;
     viewport.logical_height = height;
-    BOOST_LOG(info) << "[wayland] Logical size: "sv << width << 'x' << height;
+    BOOST_LOG(debug) << "[wayland] Logical size: "sv << width << 'x' << height;
   }
 
   void monitor_t::wl_mode(
@@ -220,7 +220,7 @@ namespace wl {
     std::int32_t height,
     std::int32_t refresh
   ) {
-    BOOST_LOG(info) << "[wayland] Resolution: "sv << width << 'x' << height;
+    BOOST_LOG(debug) << "[wayland] Resolution: "sv << width << 'x' << height;
 
     if (!(flags & WL_OUTPUT_MODE_CURRENT)) {
       return;
@@ -276,25 +276,25 @@ namespace wl {
     BOOST_LOG(debug) << "[wayland] Available interface: "sv << interface_name << '(' << id << ") version "sv << version;
 
     if (!std::strcmp(interface_name, wl_output_interface.name)) {
-      BOOST_LOG(info) << "[wayland] Found interface: "sv << interface_name << '(' << id << ") version "sv << version;
+      BOOST_LOG(debug) << "[wayland] Found interface: "sv << interface_name << '(' << id << ") version "sv << version;
       monitors.emplace_back(
         std::make_unique<monitor_t>(
           (wl_output *) wl_registry_bind(registry, id, &wl_output_interface, 2)
         )
       );
     } else if (!std::strcmp(interface_name, zxdg_output_manager_v1_interface.name)) {
-      BOOST_LOG(info) << "[wayland] Found interface: "sv << interface_name << '(' << id << ") version "sv << version;
+      BOOST_LOG(debug) << "[wayland] Found interface: "sv << interface_name << '(' << id << ") version "sv << version;
       output_manager = (zxdg_output_manager_v1 *) wl_registry_bind(registry, id, &zxdg_output_manager_v1_interface, version);
 
       interface[XDG_OUTPUT] = true;
     } else if (!std::strcmp(interface_name, zwlr_screencopy_manager_v1_interface.name)) {
-      BOOST_LOG(info) << "[wayland] Found interface: "sv << interface_name << '(' << id << ") version "sv << version;
+      BOOST_LOG(debug) << "[wayland] Found interface: "sv << interface_name << '(' << id << ") version "sv << version;
       screencopy_manager = (zwlr_screencopy_manager_v1 *) wl_registry_bind(registry, id, &zwlr_screencopy_manager_v1_interface, version);
       screencopy_version = version;
 
       interface[WLR_EXPORT_DMABUF] = true;
     } else if (!std::strcmp(interface_name, zwp_linux_dmabuf_v1_interface.name)) {
-      BOOST_LOG(info) << "[wayland] Found interface: "sv << interface_name << '(' << id << ") version "sv << version;
+      BOOST_LOG(debug) << "[wayland] Found interface: "sv << interface_name << '(' << id << ") version "sv << version;
       dmabuf_interface = (zwp_linux_dmabuf_v1 *) wl_registry_bind(registry, id, &zwp_linux_dmabuf_v1_interface, std::min(version, 3u));
       zwp_linux_dmabuf_v1_add_listener(dmabuf_interface, &dmabuf_listener, this);
 
@@ -735,21 +735,6 @@ namespace wl {
     display.roundtrip();
 
     return std::move(interface.monitors);
-  }
-
-  static bool validate() {
-    display_t display;
-
-    return display.init() == 0;
-  }
-
-  /**
-   * @brief Initialize Wayland registry interfaces required for capture.
-   */
-  int init() {
-    static bool validated = validate();
-
-    return !validated;
   }
 
 }  // namespace wl
