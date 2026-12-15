@@ -4,12 +4,17 @@
  */
 // standard includes
 #include <array>
+#include <chrono>
+#include <csignal>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <errno.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <future>
+#include <limits>
+#include <mutex>
 #include <ranges>
 #include <stdexcept>
 #include <thread>
@@ -21,6 +26,8 @@
 #include <linux/dma-buf.h>
 #include <sys/capability.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
@@ -194,6 +201,362 @@ namespace platf {
         safe::queue_t<std::function<void()>> queue_ {32, safe::queue_t<std::function<void()>>::overflow_policy_e::reject};
         std::jthread thread_;
       };
+
+      constexpr std::uint32_t kms_bridge_protocol_version = 1u;
+      constexpr std::uint32_t kms_bridge_req_flag_cursor = 1u << 0;
+      constexpr std::uint32_t kms_bridge_resp_flag_cursor_memfd = 1u << 0;
+      constexpr std::uint32_t kms_bridge_no_fd = 0xFFFFFFFFu;
+
+      struct kms_bridge_req {
+        std::uint32_t version;
+        std::uint32_t card_minor;
+        std::uint32_t fb_id;
+        std::uint32_t flags;
+      };
+
+      struct kms_bridge_resp {
+        std::int32_t status;
+        std::uint32_t width;
+        std::uint32_t height;
+        std::uint32_t pixel_format;
+        std::uint64_t modifier;
+        std::uint32_t pitches[4];
+        std::uint32_t offsets[4];
+        std::uint32_t fd_index[4];
+        std::uint32_t num_fds;
+        std::uint32_t flags;
+      };
+
+      static_assert(sizeof(kms_bridge_req) == 16, "kms_bridge_req must be 16 bytes");
+      static_assert(sizeof(kms_bridge_resp) == 80, "kms_bridge_resp must be 80 bytes");
+
+      struct bridge_fb_data {
+        std::uint32_t fb_id = 0;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        std::uint32_t pixel_format = DRM_FORMAT_XRGB8888;
+        std::uint64_t modifier = DRM_FORMAT_MOD_INVALID;
+        std::array<std::uint32_t, 4> pitches {};
+        std::array<std::uint32_t, 4> offsets {};
+        std::array<file_t, 4> exported_fds {};
+        std::array<std::uint32_t, 4> exported_fd_index {
+          kms_bridge_no_fd,
+          kms_bridge_no_fd,
+          kms_bridge_no_fd,
+          kms_bridge_no_fd,
+        };
+        bool is_cursor_memfd = false;
+      };
+
+      /**
+       * @brief Optional SOCK_SEQPACKET + SCM_RIGHTS client for host KMS bridge (Flatpak).
+       *
+       * Inactive unless MONITORIZE_KMS_BRIDGE_CMD or MONITORIZE_KMS_BRIDGE_FD is set.
+       */
+      class kms_bridge_client {
+      public:
+        static bool is_configured() {
+          const char *fd_env = std::getenv("MONITORIZE_KMS_BRIDGE_FD");
+          if (fd_env && *fd_env) {
+            return true;
+          }
+          const char *cmd_env = std::getenv("MONITORIZE_KMS_BRIDGE_CMD");
+          return cmd_env && *cmd_env;
+        }
+
+        static std::optional<std::uint32_t> parse_card_minor(std::string_view path) {
+          constexpr std::string_view prefix = "/dev/dri/card"sv;
+          if (!path.starts_with(prefix) || path.size() == prefix.size()) {
+            return std::nullopt;
+          }
+          std::uint32_t value = 0;
+          for (char ch : path.substr(prefix.size())) {
+            if (ch < '0' || ch > '9') {
+              return std::nullopt;
+            }
+            value = value * 10u + static_cast<std::uint32_t>(ch - '0');
+            if (value > 63u) {
+              return std::nullopt;
+            }
+          }
+          return value;
+        }
+
+        static kms_bridge_client &instance() {
+          static kms_bridge_client client;
+          return client;
+        }
+
+        std::optional<bridge_fb_data> get_fb(std::uint32_t card_minor, std::uint32_t fb_id, bool is_cursor) {
+          std::lock_guard lock(mutex_);
+          for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!ensure_connected()) {
+              return std::nullopt;
+            }
+            bool transport_error = false;
+            auto result = request_once(card_minor, fb_id, is_cursor, transport_error);
+            if (result.has_value() || !transport_error || !owns_connection_) {
+              return result;
+            }
+            disconnect_locked();
+          }
+          return std::nullopt;
+        }
+
+        ~kms_bridge_client() {
+          std::lock_guard lock(mutex_);
+          disconnect_locked();
+        }
+
+      private:
+        kms_bridge_client() = default;
+
+        void disconnect_locked() {
+          if (owns_connection_ && sock_fd_ >= 0) {
+            close(sock_fd_);
+          }
+          sock_fd_ = -1;
+          owns_connection_ = false;
+          if (child_pid_ > 0) {
+            int status = 0;
+            bool reaped = false;
+            for (int attempt = 0; attempt < 20; ++attempt) {
+              const pid_t rc = waitpid(child_pid_, &status, WNOHANG);
+              if (rc == child_pid_ || (rc < 0 && errno != EINTR)) {
+                reaped = true;
+                break;
+              }
+              std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            if (!reaped) {
+              (void) kill(child_pid_, SIGTERM);
+              for (int attempt = 0; attempt < 20; ++attempt) {
+                const pid_t rc = waitpid(child_pid_, &status, WNOHANG);
+                if (rc == child_pid_ || (rc < 0 && errno != EINTR)) {
+                  reaped = true;
+                  break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+              }
+            }
+            if (!reaped) {
+              (void) kill(child_pid_, SIGKILL);
+              while (waitpid(child_pid_, &status, 0) < 0 && errno == EINTR) {
+              }
+            }
+            child_pid_ = -1;
+          }
+        }
+
+        bool ensure_connected() {
+          if (sock_fd_ >= 0) {
+            return true;
+          }
+
+          if (const char *fd_env = std::getenv("MONITORIZE_KMS_BRIDGE_FD"); fd_env && *fd_env) {
+            char *end = nullptr;
+            errno = 0;
+            long parsed = std::strtol(fd_env, &end, 10);
+            if (errno != 0 || end == fd_env || *end != '\0' || parsed < 0 || parsed > std::numeric_limits<int>::max()) {
+              BOOST_LOG(error) << "[kms-bridge] Invalid MONITORIZE_KMS_BRIDGE_FD value"sv;
+              errno = EINVAL;
+              return false;
+            }
+            sock_fd_ = static_cast<int>(parsed);
+            owns_connection_ = false;
+            return true;
+          }
+
+          const char *cmd_env = std::getenv("MONITORIZE_KMS_BRIDGE_CMD");
+          if (!cmd_env || !*cmd_env) {
+            errno = ENOENT;
+            return false;
+          }
+
+          int sv[2] {-1, -1};
+          if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
+            BOOST_LOG(error) << "[kms-bridge] socketpair failed: "sv << strerror(errno);
+            return false;
+          }
+
+          const bool in_flatpak = (access("/.flatpak-info", F_OK) == 0);
+          std::string bridge_path(cmd_env);
+
+          pid_t pid = fork();
+          if (pid < 0) {
+            const int err = errno;
+            close(sv[0]);
+            close(sv[1]);
+            errno = err;
+            BOOST_LOG(error) << "[kms-bridge] fork failed: "sv << strerror(err);
+            return false;
+          }
+
+          if (pid == 0) {
+            close(sv[0]);
+            constexpr int forwarded_fd = 3;
+            if (sv[1] != forwarded_fd) {
+              if (dup2(sv[1], forwarded_fd) < 0) {
+                _exit(127);
+              }
+              close(sv[1]);
+            }
+            if (fcntl(forwarded_fd, F_SETFD, 0) != 0) {
+              _exit(127);
+            }
+            if (in_flatpak) {
+              char *const argv[] = {
+                const_cast<char *>("flatpak-spawn"),
+                const_cast<char *>("--host"),
+                const_cast<char *>("--directory=/"),
+                const_cast<char *>("--forward-fd=3"),
+                const_cast<char *>(bridge_path.c_str()),
+                const_cast<char *>("--fd"),
+                const_cast<char *>("3"),
+                nullptr,
+              };
+              execvp("flatpak-spawn", argv);
+            } else {
+              char *const argv[] = {
+                const_cast<char *>(bridge_path.c_str()),
+                const_cast<char *>("--fd"),
+                const_cast<char *>("3"),
+                nullptr,
+              };
+              execvp(bridge_path.c_str(), argv);
+            }
+            _exit(127);
+          }
+
+          close(sv[1]);
+          struct timeval io_timeout {};
+          io_timeout.tv_sec = 5;
+          io_timeout.tv_usec = 0;
+          (void) setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout));
+          (void) setsockopt(sv[0], SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout));
+          sock_fd_ = sv[0];
+          child_pid_ = pid;
+          owns_connection_ = true;
+          return true;
+        }
+
+        std::optional<bridge_fb_data> request_once(
+          std::uint32_t card_minor,
+          std::uint32_t fb_id,
+          bool is_cursor,
+          bool &transport_error
+        ) {
+          transport_error = false;
+          kms_bridge_req req {};
+          req.version = kms_bridge_protocol_version;
+          req.card_minor = card_minor;
+          req.fb_id = fb_id;
+          req.flags = is_cursor ? kms_bridge_req_flag_cursor : 0u;
+
+          struct iovec send_iov {};
+          send_iov.iov_base = &req;
+          send_iov.iov_len = sizeof(req);
+
+          struct msghdr send_msg {};
+          send_msg.msg_iov = &send_iov;
+          send_msg.msg_iovlen = 1;
+
+          ssize_t sent = 0;
+          do {
+            sent = sendmsg(sock_fd_, &send_msg, MSG_NOSIGNAL);
+          } while (sent < 0 && errno == EINTR);
+
+          if (sent != static_cast<ssize_t>(sizeof(req))) {
+            transport_error = true;
+            return std::nullopt;
+          }
+
+          kms_bridge_resp resp {};
+          struct iovec recv_iov {};
+          recv_iov.iov_base = &resp;
+          recv_iov.iov_len = sizeof(resp);
+
+          alignas(struct cmsghdr) char cmsg_buf[CMSG_SPACE(sizeof(int) * 4)] {};
+          struct msghdr recv_msg {};
+          recv_msg.msg_iov = &recv_iov;
+          recv_msg.msg_iovlen = 1;
+          recv_msg.msg_control = cmsg_buf;
+          recv_msg.msg_controllen = sizeof(cmsg_buf);
+
+          ssize_t received = 0;
+          do {
+            received = recvmsg(sock_fd_, &recv_msg, MSG_CMSG_CLOEXEC);
+          } while (received < 0 && errno == EINTR);
+
+          if (received <= 0) {
+            transport_error = true;
+            if (received == 0) {
+              errno = EPIPE;
+            }
+            return std::nullopt;
+          }
+
+          std::array<file_t, 4> fds {};
+          std::size_t fd_count = 0;
+          for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&recv_msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&recv_msg, cmsg)) {
+            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+              const std::size_t bytes = cmsg->cmsg_len - CMSG_LEN(0);
+              const std::size_t count = bytes / sizeof(int);
+              for (std::size_t i = 0; i < count; ++i) {
+                int incoming_fd = -1;
+                std::memcpy(&incoming_fd, CMSG_DATA(cmsg) + i * sizeof(int), sizeof(int));
+                if (fd_count < fds.size()) {
+                  fds[fd_count++].el = incoming_fd;
+                } else if (incoming_fd >= 0) {
+                  close(incoming_fd);
+                }
+              }
+            }
+          }
+
+          if (received != static_cast<ssize_t>(sizeof(resp)) || (recv_msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0) {
+            errno = EPROTO;
+            return std::nullopt;
+          }
+
+          if (resp.status != 0) {
+            errno = (resp.status < 0) ? -resp.status : EIO;
+            return std::nullopt;
+          }
+
+          if (resp.num_fds == 0 || resp.num_fds > fds.size() || fd_count != resp.num_fds ||
+              resp.fd_index[0] == kms_bridge_no_fd || resp.width == 0 || resp.height == 0 ||
+              (resp.flags & ~kms_bridge_resp_flag_cursor_memfd) != 0 || (resp.flags && !is_cursor)) {
+            errno = EPROTO;
+            return std::nullopt;
+          }
+
+          for (std::uint32_t idx : resp.fd_index) {
+            if (idx != kms_bridge_no_fd && idx >= resp.num_fds) {
+              errno = EPROTO;
+              return std::nullopt;
+            }
+          }
+
+          bridge_fb_data out {};
+          out.fb_id = fb_id;
+          out.width = resp.width;
+          out.height = resp.height;
+          out.pixel_format = resp.pixel_format;
+          out.modifier = resp.modifier;
+          std::copy_n(resp.pitches, out.pitches.size(), out.pitches.begin());
+          std::copy_n(resp.offsets, out.offsets.size(), out.offsets.begin());
+          std::copy_n(resp.fd_index, out.exported_fd_index.size(), out.exported_fd_index.begin());
+          out.exported_fds = std::move(fds);
+          out.is_cursor_memfd = (resp.flags & kms_bridge_resp_flag_cursor_memfd) != 0;
+          return out;
+        }
+
+        std::mutex mutex_;
+        int sock_fd_ = -1;
+        pid_t child_pid_ = -1;
+        bool owns_connection_ = false;
+      };
     }  // namespace
 
 #if defined(__linux__)
@@ -204,6 +567,9 @@ namespace platf {
      * @return A file descriptor on success, or `-1` on failure.
      */
     int privileged_open_drm_card_fd(const char *path) {
+      if (kms_bridge_client::is_configured()) {
+        return platf::open_drm_card_fd(path);
+      }
       return privileged_drm_worker::open_drm_card_fd_privileged(path);
     }
 
@@ -270,6 +636,36 @@ namespace platf {
         std::copy_n(fb2->offsets, offsets.size(), offsets.begin());
       }
 
+      /**
+       * @brief Wrap DRM framebuffer metadata and DMA-BUF fds received from monitorize-kms-bridge.
+       */
+      explicit wrapper_fb(bridge_fb_data &&bridge):
+          card_fd {0},
+          fb_id {bridge.fb_id},
+          width {bridge.width},
+          height {bridge.height},
+          pixel_format {bridge.pixel_format},
+          modifier {bridge.modifier},
+          handles {},
+          pitches {bridge.pitches},
+          offsets {bridge.offsets},
+          exported_fds {std::move(bridge.exported_fds)},
+          exported_fd_index {bridge.exported_fd_index},
+          from_bridge {true},
+          is_cursor_memfd {bridge.is_cursor_memfd} {
+      }
+
+      bool has_plane(int index) const {
+        if (index < 0 || index >= 4) {
+          return false;
+        }
+        if (from_bridge) {
+          const auto fd_idx = exported_fd_index[index];
+          return fd_idx < exported_fds.size() && exported_fds[fd_idx].el >= 0;
+        }
+        return handles[index] != 0;
+      }
+
       ~wrapper_fb() {
         std::ranges::for_each(handles, [&](auto &handle) {
           if (handle) {
@@ -298,6 +694,15 @@ namespace platf {
       std::array<uint32_t, 4> handles;  ///< GEM handles for each framebuffer plane.
       std::array<uint32_t, 4> pitches;  ///< Row stride in bytes for each framebuffer plane.
       std::array<uint32_t, 4> offsets;  ///< Byte offset to the first pixel for each framebuffer plane.
+      std::array<file_t, 4> exported_fds {};  ///< DMA-BUF/memfd descriptors received from host bridge.
+      std::array<std::uint32_t, 4> exported_fd_index {
+        kms_bridge_no_fd,
+        kms_bridge_no_fd,
+        kms_bridge_no_fd,
+        kms_bridge_no_fd,
+      };  ///< Plane-to-exported_fds mapping when from_bridge is true.
+      bool from_bridge = false;  ///< True when metadata and fds came from monitorize-kms-bridge.
+      bool is_cursor_memfd = false;  ///< True when exported_fds[0] is a CPU-mappable cursor memfd.
     };
 
     /**
@@ -693,7 +1098,10 @@ namespace platf {
        * @return 0 on success; nonzero or negative platform status on failure.
        */
       int init(const char *path) {
-        fd.el = platf::kms::privileged_drm_worker::open_drm_card_fd_privileged(path);
+        card_minor = kms_bridge_client::parse_card_minor(path);
+        fd.el = kms_bridge_client::is_configured() ?
+                  platf::open_drm_card_fd(path) :
+                  platf::kms::privileged_drm_worker::open_drm_card_fd_privileged(path);
         if (fd.el < 0) {
           return -1;
         }
@@ -750,7 +1158,23 @@ namespace platf {
        * @param plane DRM or EGL plane index being described.
        * @return Framebuffer metadata wrapper, or nullptr when the framebuffer cannot be read.
        */
-      fb_t fb(plane_t::pointer plane) {
+      fb_t fb(plane_t::pointer plane, bool is_cursor = false) {
+        if (kms_bridge_client::is_configured()) {
+          if (!plane || plane->fb_id == 0) {
+            errno = EINVAL;
+            return nullptr;
+          }
+          if (!card_minor.has_value()) {
+            errno = ENODEV;
+            return nullptr;
+          }
+          auto bridge_fb = kms_bridge_client::instance().get_fb(*card_minor, plane->fb_id, is_cursor);
+          if (!bridge_fb.has_value()) {
+            return nullptr;
+          }
+          return std::make_unique<wrapper_fb>(std::move(*bridge_fb));
+        }
+
         auto fb2 = platf::kms::privileged_drm_worker::drmModeGetFB2_privileged(fd.el, plane->fb_id);
         if (fb2) {
           return std::make_unique<wrapper_fb>(fd.el, fb2);
@@ -940,6 +1364,20 @@ namespace platf {
         return fb_fd;
       }
 
+      file_t plane_fd(const wrapper_fb &fb, int plane_index) {
+        if (plane_index < 0 || plane_index >= 4) {
+          return {};
+        }
+        if (fb.from_bridge) {
+          const auto fd_idx = fb.exported_fd_index[plane_index];
+          if (fd_idx >= fb.exported_fds.size() || fb.exported_fds[fd_idx].el < 0) {
+            return {};
+          }
+          return file_t {fcntl(fb.exported_fds[fd_idx].el, F_DUPFD_CLOEXEC, 0)};
+        }
+        return handleFD(fb.handles[plane_index]);
+      }
+
       /**
        * @brief Return DRM object properties for the resource.
        *
@@ -1033,6 +1471,7 @@ namespace platf {
       file_t fd;  ///< DRM card file descriptor.
       file_t render_fd;  ///< Render fd.
       plane_res_t plane_res;  ///< Plane res.
+      std::optional<std::uint32_t> card_minor;  ///< DRM minor number for host bridge requests.
     };
 
     /**
@@ -1210,17 +1649,17 @@ namespace platf {
               return -1;
             }
 
-            if (!fb->handles[0]) {
+            if (!fb->has_plane(0)) {
               BOOST_LOG(error) << "Couldn't get handle for DRM Framebuffer ["sv << plane->fb_id << "]: Probably not permitted"sv;
               return -1;
             }
 
             for (int i = 0; i < 4; ++i) {
-              if (!fb->handles[i]) {
+              if (!fb->has_plane(i)) {
                 break;
               }
 
-              auto fb_fd = card.handleFD(fb->handles[i]);
+              auto fb_fd = card.plane_fd(*fb, i);
               if (fb_fd.el < 0) {
                 BOOST_LOG(error) << "Couldn't get primary file descriptor for Framebuffer ["sv << fb->fb_id << "]: "sv << strerror(errno);
                 continue;
@@ -1544,8 +1983,8 @@ namespace platf {
 
         // If the cursor is dirty, map it so we can download the new image
         if (cursor_dirty) {
-          auto fb = card.fb(plane.get());
-          if (!fb || !fb->handles[0]) {
+          auto fb = card.fb(plane.get(), true);
+          if (!fb || !fb->has_plane(0)) {
             // This means the cursor is not currently visible
             captured_cursor.visible = false;
             return;
@@ -1574,24 +2013,31 @@ namespace platf {
           auto src_h = *prop_src_h >> 16;
 
           // Check for a legal source rectangle
-          if (src_x + src_w > fb->width || src_y + src_h > fb->height) {
+          if (src_w == 0 || src_h == 0 || src_x + src_w > fb->width || src_y + src_h > fb->height ||
+              src_x + src_w > fb->pitches[0] / 4) {
             BOOST_LOG(error) << "Illegal source size: ["sv << src_x + src_w << ',' << src_y + src_h << "] > ["sv << fb->width << ',' << fb->height << ']';
             captured_cursor.visible = false;
             return;
           }
 
-          file_t plane_fd = card.handleFD(fb->handles[0]);
+          file_t plane_fd = card.plane_fd(*fb, 0);
           if (plane_fd.el < 0) {
             captured_cursor.visible = false;
             return;
           }
 
           // We will map the entire region, but only copy what the source rectangle specifies
-          size_t mapped_size = ((size_t) fb->pitches[0]) * fb->height;
-          void *mapped_data = mmap(nullptr, mapped_size, PROT_READ, MAP_SHARED, plane_fd.el, fb->offsets[0]);
+          const auto offset = fb->is_cursor_memfd ? 0u : fb->offsets[0];
+          const auto size = static_cast<std::uint64_t>(fb->pitches[0]) * fb->height;
+          if (size > std::numeric_limits<std::size_t>::max() - offset) {
+            captured_cursor.visible = false;
+            return;
+          }
+          const auto mapped_size = static_cast<std::size_t>(size) + offset;
+          void *mapped_data = mmap(nullptr, mapped_size, PROT_READ, MAP_SHARED, plane_fd.el, 0);
 
           // If we got ENOSYS back, let's try to map it as a dumb buffer instead (required for Nvidia GPUs)
-          if (mapped_data == MAP_FAILED && errno == ENOSYS) {
+          if (mapped_data == MAP_FAILED && errno == ENOSYS && !fb->from_bridge) {
             drm_mode_map_dumb map = {};
             map.handle = fb->handles[0];
             if (drmIoctl(card.fd.el, DRM_IOCTL_MODE_MAP_DUMB, &map) < 0) {
@@ -1609,27 +2055,32 @@ namespace platf {
             return;
           }
 
-          captured_cursor.pixels.resize(src_w * src_h * 4);
+          const auto *pixels = static_cast<const std::uint8_t *>(mapped_data) + offset;
+          captured_cursor.pixels.resize(static_cast<std::size_t>(src_w * 4) * src_h);
 
           // Prepare to read the dmabuf from the CPU
           struct dma_buf_sync sync;
-          sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
-          drmIoctl(plane_fd.el, DMA_BUF_IOCTL_SYNC, &sync);
+          if (!fb->is_cursor_memfd) {
+            sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+            drmIoctl(plane_fd.el, DMA_BUF_IOCTL_SYNC, &sync);
+          }
 
           // If the image is tightly packed, copy it in one shot
           if (fb->pitches[0] == src_w * 4 && src_x == 0) {
-            memcpy(captured_cursor.pixels.data(), &((std::uint8_t *) mapped_data)[src_y * fb->pitches[0]], src_h * fb->pitches[0]);
+            memcpy(captured_cursor.pixels.data(), pixels + src_y * fb->pitches[0], src_h * fb->pitches[0]);
           } else {
             // Copy row by row to deal with mismatched pitch or an X offset
             auto pixel_dst = captured_cursor.pixels.data();
             for (int y = 0; y < src_h; y++) {
-              memcpy(&pixel_dst[y * (src_w * 4)], &((std::uint8_t *) mapped_data)[(y + src_y) * fb->pitches[0] + (src_x * 4)], src_w * 4);
+              memcpy(&pixel_dst[y * (src_w * 4)], pixels + (y + src_y) * fb->pitches[0] + src_x * 4, src_w * 4);
             }
           }
 
           // End the CPU read and unmap the dmabuf
-          sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
-          drmIoctl(plane_fd.el, DMA_BUF_IOCTL_SYNC, &sync);
+          if (!fb->is_cursor_memfd) {
+            sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+            drmIoctl(plane_fd.el, DMA_BUF_IOCTL_SYNC, &sync);
+          }
 
           munmap(mapped_data, mapped_size);
 
@@ -1700,13 +2151,13 @@ namespace platf {
           return capture_e::timeout;
         }
 
-        if (!fb->handles[0]) {
+        if (!fb->has_plane(0)) {
           BOOST_LOG(error) << "Couldn't get handle for DRM Framebuffer ["sv << plane->fb_id << "]: Probably not permitted"sv;
           return capture_e::capture_error;
         }
 
         for (int y = 0; y < 4; ++y) {
-          if (!fb->handles[y]) {
+          if (!fb->has_plane(y)) {
             // setting sd->fds[y] to a negative value indicates that sd->offsets[y] and sd->pitches[y]
             // are uninitialized and contain invalid values.
             sd->fds[y] = -1;
@@ -1716,7 +2167,7 @@ namespace platf {
             continue;
           }
 
-          file[y] = card.handleFD(fb->handles[y]);
+          file[y] = card.plane_fd(*fb, y);
           if (file[y].el < 0) {
             BOOST_LOG(error) << "Couldn't get primary file descriptor for Framebuffer ["sv << fb->fb_id << "]: "sv << strerror(errno);
             return capture_e::capture_error;
@@ -2400,11 +2851,13 @@ namespace platf {
           continue;
         }
 
-        if (!fb->handles[0]) {
+        if (!fb->has_plane(0)) {
           BOOST_LOG(error) << "Couldn't get handle for DRM Framebuffer ["sv << plane->fb_id << "]: Probably not permitted"sv;
 #if defined(SUNSHINE_BUILD_FLATPAK) || defined(SUNSHINE_BUILD_APPIMAGE)
-          BOOST_LOG((config::video.capture == "kms") ? fatal : error)
-            << "AppImage and Flatpak do not support KMS capture. Use another capture method."sv;
+          if (!kms::kms_bridge_client::is_configured()) {
+            BOOST_LOG((config::video.capture == "kms") ? fatal : error)
+              << "AppImage and Flatpak do not support KMS capture without monitorize-kms-bridge. Use another capture method or install the KMS bridge."sv;
+          }
 #endif
           break;
         }
